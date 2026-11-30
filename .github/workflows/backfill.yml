@@ -1,0 +1,43 @@
+name: One-off backfill
+
+# Manual only: Actions tab -> "One-off backfill" -> Run workflow.
+# Reads the last N days from every channel and sends matches to one person.
+# Doesn't touch state.json, so the daily digest carries on as normal.
+on:
+  workflow_dispatch:
+    inputs:
+      days:
+        description: "How many days back to read"
+        default: "90"
+      user:
+        description: "Who to send to (a name from config.yaml); blank for everyone"
+        default: "nicholas"
+      dry_run:
+        description: "Dry run: print in the log instead of sending"
+        type: boolean
+        default: false
+
+concurrency:
+  group: digest
+  cancel-in-progress: false
+
+jobs:
+  backfill:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: pip install -r requirements.txt
+      - run: python digest.py
+        env:
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          CHAT_ID: ${{ secrets.CHAT_ID }}
+          CHAT_IDS: ${{ secrets.CHAT_IDS }}
+          HOME_POSTALS: ${{ secrets.HOME_POSTALS }}
+          BACKFILL_DAYS: ${{ inputs.days }}
+          ONLY_USER: ${{ inputs.user }}
+          DRY_RUN: ${{ inputs.dry_run }}

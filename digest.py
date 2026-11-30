@@ -11,13 +11,16 @@ from dataclasses import replace
 import json
 import os
 import sys
+import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import requests
 import yaml
 
-from filters import matches
+from collections import Counter
+
+from filters import reject_reason
 from geo import Geocoder, distance_km
 from jobs import split_jobs, summary_lines
 from reader import Post, fetch_new_posts
@@ -29,6 +32,7 @@ SGT = timezone(timedelta(hours=8))
 TELEGRAM_LIMIT = 4000  # Telegram allows 4096 characters per message
 PREVIEW_LINES = 6
 DRY_RUN = os.environ.get("DRY_RUN") == "true"  # print digests instead of sending
+BACKFILL_MAX_PAGES = 10000  # one-off backfill runs read far back
 LAST_SENT = "_last_sent"  # date of the last digest, kept in state.json
 
 
@@ -42,8 +46,15 @@ def save_state(state: dict[str, int]) -> None:
     STATE_PATH.write_text(json.dumps(state, indent=2, sort_keys=True) + "\n")
 
 
-def collect(channel: str, last_id: int | None, now: datetime) -> tuple[list[Post], int | None, bool]:
+def collect(
+    channel: str, last_id: int | None, now: datetime, backfill_days: int | None = None
+) -> tuple[list[Post], int | None, bool]:
     """New posts since last_id, the ID to store next, and whether the page cap was hit."""
+    if backfill_days:
+        posts, capped = fetch_new_posts(
+            channel, since=now - timedelta(days=backfill_days), max_pages=BACKFILL_MAX_PAGES
+        )
+        return posts, None, capped
     if last_id is not None:
         posts, capped = fetch_new_posts(channel, after_id=last_id)
         return posts, max([p.id for p in posts], default=last_id), capped
@@ -55,7 +66,11 @@ def collect(channel: str, last_id: int | None, now: datetime) -> tuple[list[Post
 def format_entry(n: int, post: Post, km: float | None = None) -> str:
     body = "\n".join(html.escape(l) for l in summary_lines(post.text, PREVIEW_LINES))
     distance = f"\n📍 {km:.1f} km away" if km is not None else ""
-    return f"<b>{n}.</b> {body}{distance}\n<a href=\"{post.link}\">Open post</a> · @{html.escape(post.channel)}"
+    posted = f" · {post.date.astimezone(SGT).strftime('%d %b')}" if post.date else ""
+    return (
+        f"<b>{n}.</b> {body}{distance}\n"
+        f"<a href=\"{post.link}\">Open post</a> · @{html.escape(post.channel)}{posted}"
+    )
 
 
 def build_messages(
@@ -91,6 +106,7 @@ def send(messages: list[str], token: str, chat_id: str) -> None:
         )
         if not resp.ok:
             raise RuntimeError(f"Telegram sendMessage failed: {resp.status_code} {resp.text}")
+        time.sleep(1)  # stay under Telegram's per-chat rate limit on long digests
 
 
 def _parse_ids(raw: str) -> dict[str, str]:
@@ -123,7 +139,12 @@ def main() -> int:
     config = yaml.safe_load(CONFIG_PATH.read_text())
     users = config.get("users", [])
     chat_ids = load_chat_ids(users)
-    state = {} if os.environ.get("FULL_DAY") == "true" else load_state()
+    # One-off backfill: read the last N days, send only to ONLY_USER (if set), save nothing.
+    backfill_days = int(os.environ.get("BACKFILL_DAYS") or 0) or None
+    only_user = (os.environ.get("ONLY_USER") or "").strip().lower()
+    if only_user:
+        users = [u for u in users if str(u["name"]).lower() == only_user]
+    state = {} if os.environ.get("FULL_DAY") == "true" or backfill_days else load_state()
     now = datetime.now(timezone.utc)
     today = now.astimezone(SGT).date().isoformat()
 
@@ -138,11 +159,13 @@ def main() -> int:
     checked = 0
     failed: list[str] = []
     capped_channels: list[str] = []
+    reasons: dict[str, Counter] = {u["name"]: Counter() for u in users}
+    near_misses: dict[str, list[str]] = {u["name"]: [] for u in users}
 
     for channel in config["sources"]:
         key = channel.lstrip("@").lower()
         try:
-            posts, next_id, capped = collect(channel.lstrip("@"), state.get(key), now)
+            posts, next_id, capped = collect(channel.lstrip("@"), state.get(key), now, backfill_days)
         except Exception as exc:  # one broken channel shouldn't stop the digest
             print(f"[warn] {channel}: {exc}", file=sys.stderr)
             failed.append(channel)
@@ -152,12 +175,24 @@ def main() -> int:
             # A post can hold several jobs; match and show each one on its own.
             jobs = [replace(post, text=t) for t in split_jobs(post.text)]
             for user in users:
-                matched[user["name"]] += [j for j in jobs if matches(j, user.get("criteria", {}))]
+                for job in jobs:
+                    why = reject_reason(job, user.get("criteria", {}))
+                    reasons[user["name"]][why or "matched"] += 1
+                    if why is None:
+                        matched[user["name"]].append(job)
+                    elif why not in ("level", "subject", "empty") and len(near_misses[user["name"]]) < 15:
+                        near_misses[user["name"]].append(f"{why}: {job.link}")
         if next_id is not None:
             new_state[key] = next_id
         if capped:
             capped_channels.append(channel)
         print(f"{channel}: {len(posts)} new{' (page cap reached, older posts skipped)' if capped else ''}")
+
+    for user in users:
+        name = user["name"]
+        print(f"{name}: jobs by outcome (first failed check): {dict(reasons[name].most_common())}")
+        for line in near_misses[name]:
+            print(f"  near miss, right level and subject but {line}")
 
     geo = Geocoder()
     homes = _parse_ids(os.environ.get("HOME_POSTALS", ""))
@@ -171,6 +206,8 @@ def main() -> int:
         home = homes.get(str(name).lower())
         distances = [distance_km(j.text, home, geo) for j in matched[name]] if home else None
         messages = build_messages(matched[name], checked, now, distances)
+        if backfill_days:
+            messages[0] = messages[0].replace("today", f"in the last {backfill_days} days", 1)
         if i == 0:  # problems are only reported to the first person (the admin)
             if failed:
                 messages[-1] += "\n\nCouldn't read: " + ", ".join(html.escape(c) for c in failed)
@@ -190,8 +227,8 @@ def main() -> int:
     if not sent_any:
         print("No one has a chat ID, so nothing was sent and state was not saved.", file=sys.stderr)
         return 1
-    if DRY_RUN:
-        print("Dry run: state not saved.")
+    if DRY_RUN or backfill_days:
+        print("Dry run or backfill: state not saved.")
         return 0
     new_state[LAST_SENT] = today
     save_state(new_state)

@@ -84,12 +84,18 @@ def parse_page(html: str, channel: str) -> list[Post]:
 def fetch_page(channel: str, before: Optional[int] = None, session=None) -> str:
     http = session or requests
     params = {"before": before} if before else None
-    resp = http.get(
-        PREVIEW_URL.format(channel=channel),
-        params=params,
-        headers={"User-Agent": USER_AGENT},
-        timeout=30,
-    )
+    for attempt in range(5):
+        resp = http.get(
+            PREVIEW_URL.format(channel=channel),
+            params=params,
+            headers={"User-Agent": USER_AGENT},
+            timeout=30,
+        )
+        if resp.status_code in (429, 500, 502, 503, 504) and attempt < 4:
+            time.sleep(int(resp.headers.get("Retry-After", 0)) or 5 * 2**attempt)
+            continue
+        resp.raise_for_status()
+        return resp.text
     resp.raise_for_status()
     return resp.text
 
@@ -100,6 +106,7 @@ def fetch_new_posts(
     since: Optional[datetime] = None,
     fetch=fetch_page,
     delay: float = PAGE_DELAY,
+    max_pages: Optional[int] = None,
 ) -> tuple[list[Post], bool]:
     """Posts with id > after_id (and, if given, dated at or after `since`), oldest first.
 
@@ -108,7 +115,7 @@ def fetch_new_posts(
     """
     found: dict[int, Post] = {}
     before = None
-    for page_no in range(MAX_PAGES):
+    for page_no in range(max_pages or MAX_PAGES):
         if page_no and delay:
             time.sleep(delay)
         page = parse_page(fetch(channel, before), channel)

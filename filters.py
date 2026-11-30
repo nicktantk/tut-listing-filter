@@ -28,25 +28,33 @@ def _location_ok(text: str, loc: dict) -> bool:
     return bool(towns) and bool(_keyword_pattern(towns).search(text))
 
 
-def matches(post, criteria: dict) -> bool:
+def reject_reason(post, criteria: dict) -> str | None:
+    """Why a job doesn't match, or None if it does. Checked in this order:
+    level, subject, location, online, excluded keywords."""
     text = post.text
     if not text:
-        return False
+        return "empty"
+
+    levels = criteria.get("levels", [])
+    if levels and not _keyword_pattern(levels).search(text):
+        return "level"
+
+    subjects = criteria.get("subjects", [])
+    if subjects and not _keyword_pattern(subjects).search(text):
+        return "subject"
+
+    if not _location_ok(text, criteria.get("locations", {})):
+        return "location"
+
+    if criteria.get("exclude_online") and ONLINE.search(text):
+        return "online"
 
     lowered = text.lower()
     for word in criteria.get("exclude_keywords", []):
         if word.lower() in lowered:
-            return False
+            return f"excluded: {word}"
+    return None
 
-    if criteria.get("exclude_online") and ONLINE.search(text):
-        return False
 
-    levels = criteria.get("levels", [])
-    if levels and not _keyword_pattern(levels).search(text):
-        return False
-
-    subjects = criteria.get("subjects", [])
-    if subjects and not _keyword_pattern(subjects).search(text):
-        return False
-
-    return _location_ok(text, criteria.get("locations", {}))
+def matches(post, criteria: dict) -> bool:
+    return reject_reason(post, criteria) is None
